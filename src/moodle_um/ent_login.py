@@ -117,7 +117,12 @@ def classify(url: str, html: str, moodle_user_id: int) -> PageInfo:
 # --------------------------------------------------------------------------
 
 MAX_BROWSERS = 3
+SLOT_WAIT = 20.0
 _browser_slots: asyncio.Semaphore | None = None
+
+
+class LoginBusy(RuntimeError):
+    """Every login browser slot is in use."""
 
 
 def _slots() -> asyncio.Semaphore:
@@ -125,6 +130,28 @@ def _slots() -> asyncio.Semaphore:
     if _browser_slots is None:
         _browser_slots = asyncio.Semaphore(MAX_BROWSERS)
     return _browser_slots
+
+
+async def acquire_slot() -> None:
+    try:
+        await asyncio.wait_for(_slots().acquire(), timeout=SLOT_WAIT)
+    except TimeoutError as exc:
+        raise LoginBusy() from exc
+
+
+def install_home(tmp: Home, final: Home) -> None:
+    """Replace a person's session with a fresh login, keeping their files/."""
+    kept = None
+    old_files = final.path / "files"
+    if old_files.exists():
+        kept = tmp.path.parent / f".keep-{secrets.token_hex(6)}"
+        shutil.move(str(old_files), str(kept))
+    if final.path.exists():
+        shutil.rmtree(final.path, ignore_errors=True)
+    final.path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(tmp.path), str(final.path))
+    if kept is not None:
+        shutil.move(str(kept), str(final.path / "files"))
 
 
 class LoginAttempt:
@@ -170,7 +197,7 @@ class LoginAttempt:
 
         from .auth import _launch_kwargs
 
-        await _slots().acquire()
+        await acquire_slot()
         self._slot_held = True
         ensure_app_dir(self.tmp)
         self._pw = await async_playwright().start()
@@ -201,7 +228,11 @@ class LoginAttempt:
         return await self._info()
 
     async def choose(self, method_id: str) -> PageInfo:
-        await self._page.locator(f'[data-method="{method_id}"]').first.click()
+        buttons = self._page.locator(SELECTORS["method"])
+        for i in range(await buttons.count()):
+            if await buttons.nth(i).get_attribute("data-method") == method_id:
+                await buttons.nth(i).click()
+                break
         await self._settle()
         return await self._info()
 
@@ -243,10 +274,7 @@ class LoginAttempt:
         await self.close(keep_files=True)
 
         final = moodle_user_home(user_id)
-        if final.path.exists():
-            shutil.rmtree(final.path, ignore_errors=True)
-        final.path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(self.tmp.path), str(final.path))
+        install_home(self.tmp, final)
         save_storage_state(state, final)
         cfg = load_config(final)
         cfg.update(

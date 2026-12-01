@@ -32,6 +32,14 @@ class AuthError(RuntimeError):
     """Raised when we cannot establish or restore a Moodle session."""
 
 
+class TransientAuthError(RuntimeError):
+    """Renewal could not be attempted (network, Moodle/CAS down, browser crash).
+
+    Deliberately not an AuthError: the session may still be fine, so callers
+    must not treat it as "the user has to sign in again".
+    """
+
+
 def find_browser() -> str | None:
     """Locate a Chromium/Chrome executable on the host."""
     env = os.environ.get("MOODLE_UM_BROWSER")
@@ -231,49 +239,58 @@ async def interactive_login(
 
 
 async def silent_refresh(timeout: float = 25, home: Home | None = None) -> bool:
-    """Try to renew the Moodle session using the still-valid CAS cookie."""
+    """Try to renew the Moodle session using the still-valid CAS cookie.
+
+    Returns True when renewed, False when CAS asked for a password (the
+    session is really gone). Raises TransientAuthError when the outcome is
+    unknown (launch failure, network error, slow or unexpected page).
+    """
     target = home or current_home()
     if not storage_exists(target):
         return False
     from playwright.async_api import async_playwright
 
     ensure_app_dir(target)
-    async with async_playwright() as p:
-        browser = None
-        try:
+    try:
+        async with async_playwright() as p:
             browser = await p.chromium.launch(
                 executable_path=find_browser(),
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
-            context = await browser.new_context(
-                storage_state=str(target.state_file),
-                user_agent=load_config(target).get("user_agent") or USER_AGENT,
-                viewport={"width": 1280, "height": 900},
-            )
-            page = await context.new_page()
-            await page.goto(
-                f"{get_site_url(target)}/login/index.php?authCAS=CAS",
-                wait_until="domcontentloaded",
-                timeout=45000,
-            )
-            ok = await _wait_for_login(page, timeout)
-            if not ok:
-                return False
-            state = await context.storage_state()
-            save_storage_state(state, target)
-            cfg = load_config(target)
-            cfg["user_id"] = await _user_id(page)
-            save_config(cfg, target)
-            return True
-        except Exception:
-            return False
-        finally:
-            if browser is not None:
+            try:
+                context = await browser.new_context(
+                    storage_state=str(target.state_file),
+                    user_agent=load_config(target).get("user_agent") or USER_AGENT,
+                    viewport={"width": 1280, "height": 900},
+                )
+                page = await context.new_page()
+                await page.goto(
+                    f"{get_site_url(target)}/login/index.php?authCAS=CAS",
+                    wait_until="domcontentloaded",
+                    timeout=45000,
+                )
+                if await _wait_for_login(page, timeout):
+                    state = await context.storage_state()
+                    save_storage_state(state, target)
+                    cfg = load_config(target)
+                    cfg["user_id"] = await _user_id(page)
+                    save_config(cfg, target)
+                    return True
+                if await page.locator("input[name=password]").count():
+                    return False
+                raise TransientAuthError(
+                    f"Session renewal ended on an unexpected page ({page.url})."
+                )
+            finally:
                 try:
                     await browser.close()
                 except Exception:
                     pass
+    except TransientAuthError:
+        raise
+    except Exception as exc:
+        raise TransientAuthError(f"Session renewal failed: {type(exc).__name__}") from exc
 
 
 async def ensure_session(home: Home | None = None) -> None:

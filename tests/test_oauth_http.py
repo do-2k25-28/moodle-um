@@ -257,3 +257,69 @@ def test_safe_user_path(tmp_path, monkeypatch):
             _safe_user_path("/etc/passwd")
     finally:
         config.reset_current_home(token)
+
+
+class _DummyClient:
+    async def close(self):
+        pass
+
+
+def test_auth_error_inside_tool_revokes(server, monkeypatch):
+    app, mcp_server = server
+
+    async def ok_connect(home=None):
+        return _DummyClient()
+
+    async def expired(client, query=None):
+        raise auth.AuthError("expired mid-call")
+
+    monkeypatch.setattr(mcp_server, "connect", ok_connect)
+    monkeypatch.setattr(mcp_server.services, "list_courses", expired)
+
+    async def go(client):
+        token = await obtain_token(client)
+        first = await call_tool(client, token, "moodle_list_courses")
+        second = await call_tool(client, token, "moodle_list_courses")
+        return first, second
+
+    first, second = run_with_client(app, go)
+    assert "Reconnect the Moodle connector" in first.text
+    assert second.status_code == 401
+
+
+def test_browser_tool_auth_error_revokes(server, monkeypatch):
+    app, mcp_server = server
+
+    async def expired(url, actions, screenshot=False):
+        raise auth.AuthError("redirected to CAS")
+
+    monkeypatch.setattr(mcp_server.browser, "run_actions", expired)
+
+    async def go(client):
+        token = await obtain_token(client)
+        first = await call_tool(client, token, "moodle_browser", {"url": "/my/"})
+        second = await call_tool(client, token, "moodle_browser", {"url": "/my/"})
+        return first, second
+
+    first, second = run_with_client(app, go)
+    assert "Reconnect the Moodle connector" in first.text
+    assert second.status_code == 401
+
+
+def test_transient_error_does_not_revoke(server, monkeypatch):
+    app, mcp_server = server
+
+    async def flaky(home=None):
+        raise auth.TransientAuthError("moodle down")
+
+    monkeypatch.setattr(mcp_server, "connect", flaky)
+
+    async def go(client):
+        token = await obtain_token(client)
+        first = await call_tool(client, token, "moodle_list_courses")
+        second = await call_tool(client, token, "moodle_list_courses")
+        return first, second
+
+    first, second = run_with_client(app, go)
+    assert "temporarily unreachable" in first.text
+    assert second.status_code == 200

@@ -104,17 +104,26 @@ def _safe_user_path(value: str) -> Path:
     return target
 
 
+TRANSIENT_MESSAGE = (
+    "Moodle is temporarily unreachable from the server. Try again in a few minutes."
+)
+
+
 async def _with_client(fn):
     try:
         client = await connect()
+        try:
+            return await fn(client)
+        finally:
+            await client.close()
     except auth.AuthError:
         if OAUTH:
             return _session_dead()
         raise
-    try:
-        return await fn(client)
-    finally:
-        await client.close()
+    except auth.TransientAuthError:
+        if OAUTH:
+            return {"ok": False, "error": TRANSIENT_MESSAGE}
+        raise
 
 
 @mcp.tool()
@@ -130,6 +139,8 @@ async def moodle_status() -> dict:
         if OAUTH:
             return _session_dead()
         return {"authenticated": False, "error": str(exc)}
+    except auth.TransientAuthError as exc:
+        return {"authenticated": None, "error": TRANSIENT_MESSAGE if OAUTH else str(exc)}
     try:
         return {
             "authenticated": True,
@@ -401,7 +412,16 @@ async def moodle_browser(
             ]
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-    return await browser.run_actions(url, actions, screenshot=screenshot)
+    try:
+        return await browser.run_actions(url, actions, screenshot=screenshot)
+    except auth.AuthError:
+        if OAUTH:
+            return _session_dead()
+        raise
+    except auth.TransientAuthError:
+        if OAUTH:
+            return {"ok": False, "error": TRANSIENT_MESSAGE}
+        raise
 
 
 @mcp.tool()

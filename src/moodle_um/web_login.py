@@ -11,6 +11,7 @@ The ENT password is only held in a local variable for the duration of
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import secrets
@@ -23,7 +24,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from .config import load_allowlist
-from .ent_login import PageInfo
+from .ent_login import LoginBusy, PageInfo
 from .oauth_store import Store
 
 logger = logging.getLogger("moodle_um.web_login")
@@ -42,6 +43,8 @@ MSG_EXPIRED = (
 MSG_UNKNOWN = "Something unexpected happened on the ENT page. Try again in a minute."
 MSG_PUSH = "Approve the sign-in on your phone. This page continues by itself."
 MSG_RATE = "Too many attempts. Wait a few minutes and try again."
+MSG_BUSY = "The server is busy with other sign-ins. Wait a few seconds and try again."
+SWEEP_INTERVAL = 30.0
 
 
 @dataclass
@@ -51,6 +54,7 @@ class Entry:
     req_id: str
     username: str
     last: PageInfo = field(default_factory=lambda: PageInfo("unknown"))
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 ATTEMPTS: dict[str, Entry] = {}
@@ -151,18 +155,26 @@ setTimeout(tick, 2000);
 
 
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
+    """Real client IP. Cloudflare's tunnel sets CF-Connecting-IP and overwrites
+    any client-supplied value; X-Forwarded-For is client-controlled and ignored."""
+    cf = request.headers.get("cf-connecting-ip")
+    if cf:
+        return cf.strip()
     return request.client.host if request.client else "?"
 
 
-def _rate_limited(ip: str) -> bool:
+def _rate_limited(keys: list[str]) -> bool:
+    """Record one attempt under every key; limited if any key is over."""
     now = time.time()
-    hits = [t for t in RATE.get(ip, []) if now - t < RATE_WINDOW]
-    hits.append(now)
-    RATE[ip] = hits
-    return len(hits) > RATE_LIMIT
+    for key in [k for k, v in RATE.items() if not v or now - v[-1] >= RATE_WINDOW]:
+        del RATE[key]
+    limited = False
+    for key in keys:
+        hits = [t for t in RATE.get(key, []) if now - t < RATE_WINDOW]
+        hits.append(now)
+        RATE[key] = hits
+        limited = limited or len(hits) > RATE_LIMIT
+    return limited
 
 
 async def _drop(sid: str | None) -> None:
@@ -178,6 +190,40 @@ async def _sweep() -> None:
     now = time.time()
     for sid in [s for s, e in ATTEMPTS.items() if e.expires_at < now]:
         await _drop(sid)
+
+
+_sweeper: asyncio.Task | None = None
+
+
+def start_sweeper(interval: float = SWEEP_INTERVAL) -> asyncio.Task:
+    """Close abandoned sign-ins even when nobody else visits the login page."""
+    global _sweeper
+    if _sweeper is None or _sweeper.done() or _sweeper.get_loop() is not asyncio.get_running_loop():
+
+        async def loop() -> None:
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    await _sweep()
+                except Exception:
+                    logger.exception("login sweeper failed")
+
+        _sweeper = asyncio.get_running_loop().create_task(loop())
+    return _sweeper
+
+
+class _Refused(Exception):
+    """The chosen MFA method can't be relayed (passkey) or isn't on the page."""
+
+
+async def _mfa_step(entry: Entry, form) -> PageInfo:
+    if "method" in form:
+        method = str(form["method"])
+        chosen = next((m for m in entry.last.methods if m["id"] == method), None)
+        if chosen is None or chosen["kind"] == "webauthn":
+            raise _Refused()
+        return await entry.attempt.choose(method)
+    return await entry.attempt.submit_code(str(form.get("code", "")).strip())
 
 
 def _secure_cookie() -> bool:
@@ -197,12 +243,20 @@ def login_routes(
         attempt_factory = LoginAttempt
 
     async def finalize(sid: str, entry: Entry) -> str | None:
-        """Save the session, issue the OAuth code, return Claude's redirect URL."""
+        """Save the session, issue the OAuth code, return Claude's redirect URL.
+
+        Returns "" if the pending request expired, None on any other failure.
+        """
         try:
+            if entry.username not in load_allowlist():
+                return None
             user_id, name = await entry.attempt.finish()
             store.upsert_user(user_id, entry.username, name)
             return provider.issue_code(entry.req_id, user_id)
         except KeyError:
+            return ""
+        except Exception:
+            logger.exception("finishing login failed for user=%s", entry.username)
             return None
         finally:
             await _drop(sid)
@@ -212,7 +266,13 @@ def login_routes(
         logger.info("login step user=%s state=%s", entry.username, info.state)
         if info.state == "logged_in":
             url = await finalize(sid, entry)
-            return RedirectResponse(url, status_code=302) if url else _expired()
+            if url:
+                return RedirectResponse(url, status_code=302)
+            if url == "":
+                return _expired()
+            return _password_form(
+                entry.req_id, provider.pending_client_name(entry.req_id), MSG_UNKNOWN
+            )
         if info.state in ("bad_credentials", "password"):
             await _drop(sid)
             return _password_form(
@@ -230,6 +290,7 @@ def login_routes(
         )
 
     async def login_get(request: Request) -> Response:
+        start_sweeper()
         await _sweep()
         req_id = request.query_params.get("req", "")
         client = provider.pending_client_name(req_id)
@@ -238,11 +299,12 @@ def login_routes(
         return _password_form(req_id, client)
 
     async def login_post(request: Request) -> Response:
+        start_sweeper()
         await _sweep()
         form = await request.form()
         req_id = str(form.get("req", ""))
         username = str(form.get("username", "")).strip().lower()
-        if _rate_limited(_client_ip(request)):
+        if _rate_limited([f"ip:{_client_ip(request)}", f"user:{username}"]):
             return _page("Slow down", f"<h1>Slow down</h1><p>{_text(MSG_RATE)}</p>", 429)
         client = provider.pending_client_name(req_id)
         if client is None:
@@ -255,7 +317,11 @@ def login_routes(
         entry = Entry(attempt_factory(), time.time() + LOGIN_TTL, req_id, username)
         ATTEMPTS[sid] = entry
         try:
-            info = await entry.attempt.start(username, str(form.get("password", "")))
+            async with entry.lock:
+                info = await entry.attempt.start(username, str(form.get("password", "")))
+        except LoginBusy:
+            await _drop(sid)
+            return _page("Busy", f"<h1>Busy</h1><p>{_text(MSG_BUSY)}</p>", 503)
         except Exception:
             logger.exception("login start failed for user=%s", username)
             info = PageInfo("unknown")
@@ -287,15 +353,13 @@ def login_routes(
         if entry is None:
             return _expired()
         form = await request.form()
+        if entry.lock.locked():
+            return _page("One moment", "<h1>One moment</h1><p>Still working on your last step.</p>")
         try:
-            if "method" in form:
-                method = str(form["method"])
-                chosen = next((m for m in entry.last.methods if m["id"] == method), None)
-                if chosen is None or chosen["kind"] == "webauthn":
-                    return _choice_page(entry.last, MSG_WEBAUTHN)
-                info = await entry.attempt.choose(method)
-            else:
-                info = await entry.attempt.submit_code(str(form.get("code", "")).strip())
+            async with entry.lock:
+                info = await _mfa_step(entry, form)
+        except _Refused:
+            return _choice_page(entry.last, MSG_WEBAUTHN)
         except Exception:
             logger.exception("login mfa step failed for user=%s", entry.username)
             info = PageInfo("unknown")
@@ -306,8 +370,11 @@ def login_routes(
         if entry is None or entry.expires_at < time.time():
             await _drop(sid)
             return JSONResponse({"state": "expired", "redirect": None, "message": MSG_EXPIRED})
+        if entry.lock.locked():
+            return JSONResponse({"state": entry.last.state, "redirect": None})
         try:
-            info = await entry.attempt.poll()
+            async with entry.lock:
+                info = await entry.attempt.poll()
         except Exception:
             logger.exception("login poll failed for user=%s", entry.username)
             info = PageInfo("unknown")

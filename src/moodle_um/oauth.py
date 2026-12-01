@@ -226,6 +226,9 @@ class MoodleOAuthProvider:
         data = self.store.load_token(token, "access")
         if not data:
             return None
+        user = self.store.get_user(data["user_id"])
+        if user is None or user["needs_login"] or user["ent_username"] not in load_allowlist():
+            return None
         return AccessToken(
             token=token,
             client_id=data["client_id"],

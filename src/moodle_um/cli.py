@@ -27,6 +27,9 @@ def _run(coro):
     except auth.AuthError as exc:
         typer.secho(f"Auth error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(2)
+    except auth.TransientAuthError as exc:
+        typer.secho(f"Temporary error: {exc}", fg=typer.colors.YELLOW, err=True)
+        raise typer.Exit(3)
     except MoodleError as exc:
         typer.secho(f"Moodle error: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
