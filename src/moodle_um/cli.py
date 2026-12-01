@@ -218,13 +218,20 @@ def quiz(cmid: int = typer.Argument(...)) -> None:
 
 
 @app.command("quiz-start")
-def quiz_start(cmid: int = typer.Argument(..., help="course-module id")) -> None:
+def quiz_start(
+    cmid: int = typer.Argument(..., help="course-module id"),
+    require_free_navigation: bool = typer.Option(
+        False, "--require-free-navigation", help="Start only if free navigation is visible"
+    ),
+) -> None:
     """Start/resume a quiz attempt and print its questions and choices."""
 
     async def _quiz_start():
         client = await connect()
         try:
-            return await quiz_service.start_quiz(client, cmid)
+            return await quiz_service.start_quiz(
+                client, cmid, require_free_navigation=require_free_navigation
+            )
         finally:
             await client.close()
 
@@ -234,9 +241,9 @@ def quiz_start(cmid: int = typer.Argument(..., help="course-module id")) -> None
 @app.command("quiz-attempt")
 def quiz_attempt(
     attemptid: int = typer.Argument(..., help="quiz attempt id"),
-    page: int = typer.Option(0, "--page", "-p", help="zero-based page number"),
+    page: int | None = typer.Option(None, "--page", "-p", help="Defaults to the current page"),
 ) -> None:
-    """Read one page of an in-progress quiz attempt."""
+    """Read the current quiz page, or select a page when navigation is free."""
 
     async def _quiz_attempt():
         client = await connect()
@@ -255,14 +262,17 @@ def quiz_solve(
         ..., "--answers", help='JSON map, e.g. \'{"1":"b","2":"Paris"}\''
     ),
     page: int = typer.Option(None, "--page", "-p", help="zero-based page number"),
+    advance: bool = typer.Option(False, "--advance", help="Move forward after saving"),
 ) -> None:
-    """Save answers for one quiz page (does not submit)."""
+    """Save answers for one quiz page."""
     parsed = json.loads(answers)
 
     async def _solve():
         client = await connect()
         try:
-            return await quiz_service.solve_attempt(client, attemptid, parsed, page)
+            return await quiz_service.solve_attempt(
+                client, attemptid, parsed, page, advance=advance
+            )
         finally:
             await client.close()
 
@@ -272,7 +282,9 @@ def quiz_solve(
 @app.command("quiz-submit")
 def quiz_submit(
     attemptid: int = typer.Argument(..., help="quiz attempt id"),
-    page: int = typer.Option(None, "--page", "-p", help="zero-based page number"),
+    page: int = typer.Option(
+        None, "--page", "-p", help="Deprecated. Submission uses the attempt summary."
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Confirm final submission"),
 ) -> None:
     """Submit a quiz attempt (irreversible)."""
@@ -283,7 +295,7 @@ def quiz_submit(
     async def _submit():
         client = await connect()
         try:
-            return await quiz_service.submit_attempt(client, attemptid, page)
+            return await quiz_service.submit_attempt(client, attemptid)
         finally:
             await client.close()
 

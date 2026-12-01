@@ -120,7 +120,9 @@ Only if a course has a quiz with **unlimited attempts** and no grading impact:
 ## 5. Guardrails
 
 - `moodle_quiz_submit` requires `confirm=true`.
-- The model must show the questions and proposed answers to the user first.
+- Review each sequential page before advancing unless the user authorized
+  drafting and advancing without page-by-page approval. Show the answer sheet
+  and get explicit approval before final submission.
 - No automatic answering of graded exams; the tool is for practice,
   accessibility, and self-assessment.
 - No SEB/proctoring bypass. If Moodle says SEB is required, stop.

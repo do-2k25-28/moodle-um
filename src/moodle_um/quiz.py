@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
+from httpx import Response
 
 from .client import MoodleClient, MoodleError
 from .parsers import clean_text, html_to_text, soup_of, soup_text
@@ -84,6 +85,10 @@ def _is_correct(control) -> bool:
 def _parse_question(soup: BeautifulSoup, question) -> dict[str, Any]:
     slot = _question_slot(question)
     qtype = _question_type(question)
+    display_number = soup_text(question.select_one(".info .qno"))
+    number: str | int | None = display_number or slot
+    if re.fullmatch(r"0|[1-9][0-9]*", display_number):
+        number = int(display_number)
     qtext_node = question.select_one(".qtext") or question.select_one(
         ".formulation"
     )
@@ -142,7 +147,7 @@ def _parse_question(soup: BeautifulSoup, question) -> dict[str, Any]:
 
     return {
         "slot": slot,
-        "number": slot,
+        "number": number,
         "type": qtype,
         "text": text,
         "state": state,
@@ -156,6 +161,30 @@ def _parse_question(soup: BeautifulSoup, question) -> dict[str, Any]:
             | {c["name"] for c in selects}
         ),
     }
+
+
+def quiz_view_navigation(soup: BeautifulSoup) -> str:
+    """Read an explicit navigation setting from the quiz view, if exposed."""
+    modes = {body.get("data-navmethod") for body in soup.select("body[data-navmethod]")}
+    modes.update(
+        setting.get("value")
+        for setting in soup.select(
+            'form[action*="/course/modedit.php"] select[name="navmethod"] option[selected]'
+        )
+    )
+    if modes == {"free"}:
+        return "free"
+    if modes == {"sequential"}:
+        return "sequential"
+    return "unknown"
+
+
+def _attempt_navigation(soup: BeautifulSoup) -> str:
+    if soup.select_one("#mod_quiz_navblock .qnbutton.sequential"):
+        return "sequential"
+    if soup.select_one("#mod_quiz_navblock .qnbutton.free, #mod_quiz-prev-nav"):
+        return "free"
+    return quiz_view_navigation(soup)
 
 
 def parse_attempt_page(
@@ -172,6 +201,9 @@ def parse_attempt_page(
     thispage = soup.select_one("input[name='thispage']")
     page = int(thispage["value"]) if thispage and thispage.get("value", "").isdigit() else 0
 
+    nextpage = soup.select_one("input[name='nextpage']")
+    next_value = nextpage.get("value", "") if nextpage else ""
+
     timeleft = soup_text(
         soup.select_one("#quiz-timer, .quiz-timer, [data-region='quiz-timer']")
     )
@@ -182,6 +214,9 @@ def parse_attempt_page(
     return {
         "attemptid": attemptid,
         "page": page,
+        "navigation": _attempt_navigation(soup),
+        "next_page": int(next_value) if next_value.isdecimal() else None,
+        "last_page": next_value == "-1",
         "timeleft": timeleft,
         "question_count": len(questions),
         "questions": questions,
@@ -189,7 +224,7 @@ def parse_attempt_page(
     }
 
 
-def _form_fields(form, soup: BeautifulSoup) -> dict[str, str]:
+def _form_fields(form) -> dict[str, str]:
     fields: dict[str, str] = {}
     for control in form.select("input[name]"):
         name = control.get("name")
@@ -201,17 +236,34 @@ def _form_fields(form, soup: BeautifulSoup) -> dict[str, str]:
     return fields
 
 
-async def start_quiz(client: MoodleClient, cmid: int) -> dict[str, Any]:
+def _started_attempt(html: str, url: str, navigation: str) -> dict[str, Any]:
+    result = parse_attempt_page(html, url)
+    if result["navigation"] == "unknown":
+        result["navigation"] = navigation
+    return {"started": True, **result}
+
+
+async def start_quiz(
+    client: MoodleClient, cmid: int, *, require_free_navigation: bool = False
+) -> dict[str, Any]:
     """Start or resume a quiz attempt, then return its questions."""
     html, final = await client.get_text(f"/mod/quiz/view.php?id={cmid}")
     soup = soup_of(html)
+
+    navigation = quiz_view_navigation(soup)
+    if require_free_navigation and navigation != "free":
+        return {
+            "started": False,
+            "navigation": navigation,
+            "reason": "Free navigation could not be verified from the quiz view.",
+        }
 
     # An attempt is already in progress: follow the "Continue" link.
     existing = soup.select_one('a[href*="attempt.php?attempt="]')
     if existing is not None:
         url = urljoin(final, existing["href"])
         attempt_html, attempt_url = await client.get_text(url)
-        return parse_attempt_page(attempt_html, attempt_url)
+        return _started_attempt(attempt_html, attempt_url, navigation)
 
     form = None
     for candidate in soup.select("form"):
@@ -224,11 +276,12 @@ async def start_quiz(client: MoodleClient, cmid: int) -> dict[str, Any]:
         if link is not None:
             url = urljoin(final, link["href"])
             attempt_html, attempt_url = await client.get_text(url)
-            if "attempt.php" in attempt_url:
-                return parse_attempt_page(attempt_html, attempt_url)
+            if "/mod/quiz/attempt.php" in attempt_url:
+                return _started_attempt(attempt_html, attempt_url, navigation)
             return {
                 "started": False,
                 "preflight": True,
+                "navigation": navigation,
                 "url": attempt_url,
                 "text": html_to_text(attempt_html, attempt_url),
             }
@@ -238,49 +291,108 @@ async def start_quiz(client: MoodleClient, cmid: int) -> dict[str, Any]:
         )
 
     action = urljoin(final, form["action"])
-    fields = _form_fields(form, soup)
+    fields = _form_fields(form)
     response_html, response_url = await client.post_form(action, fields)
     if "/mod/quiz/attempt.php" in response_url or soup_of(response_html).select(
         "div.que"
     ):
-        return parse_attempt_page(response_html, response_url)
+        return _started_attempt(response_html, response_url, navigation)
 
     # A preflight form (password, honour statement, SEB check, …).
     return {
         "started": False,
         "preflight": True,
+        "navigation": navigation,
         "url": response_url,
         "text": html_to_text(response_html, response_url),
         "forms": [
             {
                 "action": urljoin(response_url, f.get("action") or ""),
-                "fields": _form_fields(f, soup_of(response_html)),
+                "fields": _form_fields(f),
             }
             for f in soup_of(response_html).select("form")
         ],
     }
 
 
-async def get_attempt(
-    client: MoodleClient, attemptid: int, page: int = 0
-) -> dict[str, Any]:
-    """Read one page of an in-progress attempt."""
-    html, final = await client.get_text(
-        f"/mod/quiz/attempt.php?attempt={attemptid}&page={page}"
-    )
-    if "/mod/quiz/review.php" in final or "/mod/quiz/summary.php" in final:
-        result = parse_attempt_page(html, final, attemptid)
-        result.update(
-            {
-                "finished": True,
-                "review_url": final,
-            }
-        )
-        # The review page text duplicates the structured questions; drop it
-        # to keep MCP responses small.
+def _attempt_result(html: str, url: str, attemptid: int) -> dict[str, Any]:
+    result = parse_attempt_page(html, url, attemptid)
+    if "/mod/quiz/review.php" in url:
+        result.update({"finished": True, "review_url": url})
         result.pop("text", None)
-        return result
-    return parse_attempt_page(html, final, attemptid)
+    else:
+        result["finished"] = False
+        if "/mod/quiz/summary.php" in url:
+            result["summary_url"] = url
+    return result
+
+
+def _attempt_path(attemptid: int, page: int | None) -> str:
+    url = f"/mod/quiz/attempt.php?attempt={attemptid}"
+    return url if page is None else f"{url}&page={page}"
+
+
+def _completed_attempt(response: Response, attemptid: int) -> dict[str, Any] | None:
+    for hop in [response, *response.history]:
+        url = hop.url
+        if (
+            url.path.endswith("/mod/quiz/review.php")
+            and url.params.get("attempt") == str(attemptid)
+        ):
+            if hop is response:
+                return _attempt_result(response.text, str(url), attemptid)
+            return {"attemptid": attemptid, "finished": True, "review_url": str(url)}
+    return None
+
+
+async def _read_attempt(
+    client: MoodleClient, attemptid: int, page: int | None
+) -> tuple[str, str, dict[str, Any]]:
+    # GET attempt.php can itself advance a sequential attempt. Inspect the
+    # summary's Return to attempt form before opening any question page.
+    summary = await client.get_text_response(f"/mod/quiz/summary.php?attempt={attemptid}")
+    completed = _completed_attempt(summary, attemptid)
+    if completed is not None:
+        if not page or summary.url.path.endswith("/mod/quiz/view.php"):
+            return summary.text, str(summary.url), completed
+        html, final = await client.get_text(_attempt_path(attemptid, page))
+        return html, final, _attempt_result(html, final, attemptid)
+
+    soup = soup_of(summary.text)
+    current_page = None
+    for form in soup.select("form[action]"):
+        if not urlsplit(form["action"]).path.endswith("/mod/quiz/attempt.php"):
+            continue
+        fields = _form_fields(form)
+        if fields.get("attempt") == str(attemptid) and fields.get("page", "0").isdecimal():
+            current_page = int(fields.get("page", "0"))
+            break
+    if current_page is None:
+        if soup.select_one("form#frm-finishattempt"):
+            final = str(summary.url)
+            return summary.text, final, _attempt_result(summary.text, final, attemptid)
+        raise MoodleError("Moodle did not show the current page for this attempt.")
+
+    navigation = _attempt_navigation(soup)
+    if page is not None and page != current_page and navigation != "free":
+        raise MoodleError(
+            f"Moodle is on page {current_page}. Save that page with advance=true "
+            "before opening a later page."
+        )
+    selected_page = current_page if page is None else page
+    html, final = await client.get_text(_attempt_path(attemptid, selected_page))
+    result = _attempt_result(html, final, attemptid)
+    if result["navigation"] == "unknown":
+        result["navigation"] = navigation
+    return html, final, result
+
+
+async def get_attempt(
+    client: MoodleClient, attemptid: int, page: int | None = None
+) -> dict[str, Any]:
+    """Read the current page, or a specific page if navigation allows."""
+    _, _, result = await _read_attempt(client, attemptid, page)
+    return result
 
 
 def _attempt_form(soup: BeautifulSoup):
@@ -327,15 +439,19 @@ def _match_choice(choices: list[dict], value: Any) -> dict | None:
         if str(choice.get("value", "")).strip().lower() == needle:
             return choice
     for choice in choices:
-        label = _strip_option_prefix(str(choice.get("label", ""))).lower()
-        if label == needle or (needle and needle in label):
-            return choice
-    for choice in choices:
         label = str(choice.get("label", ""))
         prefix = re.match(r"^\s*([a-z])[.)]", label, re.IGNORECASE)
         if prefix and prefix.group(1).lower() == needle:
             return choice
-    return None
+    partial = []
+    for choice in choices:
+        full_label = str(choice.get("label", "")).strip().lower()
+        label = _strip_option_prefix(full_label)
+        if needle in (full_label, label):
+            return choice
+        if needle and needle in label:
+            partial.append(choice)
+    return partial[0] if len(partial) == 1 else None
 
 
 def resolve_answers(parsed: dict, answers: dict[str, Any]) -> dict[str, str]:
@@ -345,12 +461,8 @@ def resolve_answers(parsed: dict, answers: dict[str, Any]) -> dict[str, str]:
     label, a choice value, a text answer, or a list of labels for
     multiple-response questions.
     """
-    by_slot = {str(q.get("slot")): q for q in parsed.get("questions", [])}
-    raw_names = {
-        name
-        for q in parsed.get("questions", [])
-        for name in q.get("raw_answer_names", [])
-    }
+    questions = parsed.get("questions", [])
+    raw_names = {name for q in questions for name in q.get("raw_answer_names", [])}
     resolved: dict[str, str] = {}
 
     for key, value in answers.items():
@@ -359,9 +471,15 @@ def resolve_answers(parsed: dict, answers: dict[str, Any]) -> dict[str, str]:
             resolved[key] = "" if value is None or value is False else str(value)
             continue
 
-        question = by_slot.get(key)
-        if question is None:
+        matching = [
+            q for q in questions
+            if q.get("type") != "description" and str(q.get("number", q.get("slot"))) == key
+        ]
+        if not matching:
             raise MoodleError(f"Unknown question or input: {key}")
+        if len(matching) > 1:
+            raise MoodleError(f"Ambiguous question number {key}. Use the raw Moodle input name.")
+        question = matching[0]
 
         choices = question.get("choices") or []
         if choices:
@@ -421,80 +539,71 @@ def resolve_answers(parsed: dict, answers: dict[str, Any]) -> dict[str, str]:
     return resolved
 
 
-async def save_answers(
+async def solve_attempt(
     client: MoodleClient,
     attemptid: int,
-    answers: dict[str, str],
+    answers: dict[str, Any],
     page: int | None = None,
-    finish: bool = False,
+    *,
+    advance: bool = False,
 ) -> dict[str, Any]:
-    """Save answers for the current page (or finish/submit the attempt)."""
-    url = f"/mod/quiz/attempt.php?attempt={attemptid}"
-    if page is not None:
-        url += f"&page={page}"
-    html, final = await client.get_text(url)
-    if "/mod/quiz/review.php" in final:
-        result = parse_attempt_page(html, final, attemptid)
-        result.update({"finished": True, "review_url": final})
-        result.pop("text", None)
-        return result
+    """Save answers against the exact page used to resolve them."""
+    html, final, parsed = await _read_attempt(client, attemptid, page)
+    if parsed["finished"] or "summary_url" in parsed:
+        return parsed
+    if page is not None and parsed["page"] != page:
+        raise MoodleError(
+            f"Moodle opened page {parsed['page']} instead of page {page}. "
+            "Read the current page before saving answers."
+        )
 
-    soup = soup_of(html)
-    form = _attempt_form(soup)
+    form = _attempt_form(soup_of(html))
     if form is None:
         raise MoodleError(
             "No response form found. The attempt may be closed or already submitted."
         )
 
     fields = _attempt_fields(form)
-    for name, value in answers.items():
-        if value is None or value is False or str(value) == "":
+    for name, value in resolve_answers(parsed, answers).items():
+        if value == "":
             fields.pop(name, None)
         else:
-            fields[name] = str(value)
+            fields[name] = value
 
-    if finish:
-        fields["finishattempt"] = "1"
-        fields["timeup"] = "0"
-        fields.pop("next", None)
-    else:
+    fields["timeup"] = "0"
+    if advance:
+        if not (parsed["last_page"] or parsed["next_page"] is not None):
+            raise MoodleError("Moodle did not specify the next page.")
         fields["next"] = "1"
-        fields["timeup"] = "0"
-        thispage = int(fields.get("thispage", page or 0) or 0)
-        nextpage = fields.get("nextpage") or ""
-        if not nextpage or nextpage == "-1":
-            # Last page: save in place instead of accidentally finishing.
-            nextpage = str(thispage)
-        fields["nextpage"] = nextpage
 
     action = urljoin(final, form.get("action") or final)
     response_html, response_url = await client.post_form(action, fields)
-    if "/mod/quiz/review.php" in response_url or "/mod/quiz/summary.php" in response_url:
-        result = parse_attempt_page(response_html, response_url, attemptid)
-        result.update({"finished": True, "review_url": response_url})
-        result.pop("text", None)
-        return result
-    return parse_attempt_page(response_html, response_url, attemptid)
+    result = _attempt_result(response_html, response_url, attemptid)
+    if not (result["questions"] or result["finished"] or "summary_url" in result):
+        raise MoodleError(
+            "Moodle did not return an attempt page after saving. Check the attempt before retrying."
+        )
+    return result
 
 
-async def solve_attempt(
-    client: MoodleClient,
-    attemptid: int,
-    answers: dict[str, Any],
-    page: int | None = None,
-) -> dict[str, Any]:
-    """Resolve user-friendly answers against the attempt page and save them."""
-    url = f"/mod/quiz/attempt.php?attempt={attemptid}"
-    if page is not None:
-        url += f"&page={page}"
-    html, final = await client.get_text(url)
-    parsed = parse_attempt_page(html, final, attemptid)
-    resolved = resolve_answers(parsed, answers)
-    return await save_answers(client, attemptid, resolved, page=page, finish=False)
+async def submit_attempt(client: MoodleClient, attemptid: int) -> dict[str, Any]:
+    """Finish the attempt using Moodle's summary form."""
+    summary = await client.get_text_response(f"/mod/quiz/summary.php?attempt={attemptid}")
+    completed = _completed_attempt(summary, attemptid)
+    if completed is not None:
+        return completed
 
+    form = soup_of(summary.text).select_one("form#frm-finishattempt")
+    if form is None:
+        raise MoodleError("Moodle did not offer a finish form for this attempt.")
 
-async def submit_attempt(
-    client: MoodleClient, attemptid: int, page: int | None = None
-) -> dict[str, Any]:
-    """Finish and submit the attempt."""
-    return await save_answers(client, attemptid, {}, page=page, finish=True)
+    fields = _form_fields(form)
+    if fields.get("attempt") != str(attemptid) or fields.get("finishattempt") != "1":
+        raise MoodleError("Moodle returned an unexpected finish form.")
+
+    action = urljoin(str(summary.url), form.get("action") or "")
+    response = await client.post_form_response(action, fields)
+    completed = _completed_attempt(response, attemptid)
+    if completed is None:
+        raise MoodleError("Moodle did not confirm submission. Check the attempt before retrying.")
+    return completed

@@ -290,7 +290,7 @@ Tools appear as `mcp__um__moodle_*` (the server name is `um`). Remove with
 | `moodle_get_quiz` | Quiz settings, attempts, `start_url` |
 | `moodle_quiz_start` | Start/resume an attempt; return questions, choices, input names |
 | `moodle_quiz_attempt` | Read one page of an in-progress or finished attempt |
-| `moodle_quiz_solve` | Save answers from question numbers/labels (does not submit) |
+| `moodle_quiz_solve` | Save a page in place or explicitly advance |
 | `moodle_quiz_submit` | Final submit, `confirm=true` required |
 | `moodle_get_grades` | Grade report for a course |
 | `moodle_upcoming` | Upcoming deadlines/calendar |
@@ -304,7 +304,7 @@ Typical agent flow:
 2. `moodle_get_course` / `moodle_list_assignments` → see what is due.
 3. `moodle_get_assignment` → read instructions and attachments.
 4. Ask the user to confirm, then `moodle_submit_assignment(confirm=true, …)`.
-5. For a quiz: `moodle_quiz_start` → solve/read questions → `moodle_quiz_solve` → user confirms → `moodle_quiz_submit`.
+5. For a quiz, [check navigation and review answers on the same attempt](#solving-workflow).
 
 The server instructions tell the model to never submit without explicit user
 confirmation and never invent answers for an exam.
@@ -428,15 +428,15 @@ tool out; it does not end a separately open browser session.
 
 v0.3 adds the full **read → solve → submit** loop:
 
-- `moodle_quiz_start(cmid)` starts or resumes an attempt (it does not submit)
+- `moodle_quiz_start(cmid, require_free_navigation=false)` starts or resumes an attempt
   and returns the attempt id, page, timer, question text, choices, select
   options, text fields and the exact input names. Starting can consume one of
   your allowed attempts, so only use it when you explicitly want to take the
   quiz.
-- `moodle_quiz_attempt(attemptid, page=0)` reads an in-progress page; if the
+- `moodle_quiz_attempt(attemptid, page=None)` reads an in-progress page; if the
   attempt is finished, it parses the review page and returns the questions with
   their correct-answer markers.
-- `moodle_quiz_solve(attemptid, answers, page=None)` maps answers such as
+- `moodle_quiz_solve(attemptid, answers, page=None, advance=false)` maps answers such as
   `{"1": "b", "2": "Paris", "3": ["A", "C"]}` to the real Moodle inputs and
   saves the page. It does not submit.
 - `moodle_quiz_submit(attemptid, confirm=true)` finishes the attempt. It is
@@ -467,13 +467,23 @@ Example shape:
 
 ### Solving workflow
 
-1. `moodle_quiz_start(cmid)` (or `moodle_quiz_attempt` for an in-progress
-   attempt) returns the questions and choices.
-2. The AI proposes answers. Show the questions and answers to the user.
-3. `moodle_quiz_solve(attemptid, {"1": "b", "2": "Paris"})` saves the page.
-   Repeat for each page.
-4. After the user confirms, `moodle_quiz_submit(attemptid, confirm=true)`.
-5. Review the result page.
+1. Use `moodle_get_quiz(cmid)` before starting. The navigation result is
+   `free`, `sequential`, or `unknown` when the quiz view omits the setting.
+   Use `moodle_quiz_start(cmid, require_free_navigation=true)` to start only
+   when free navigation is visible before starting.
+2. Starting may consume an attempt and begin the timer. Keep the returned
+   `attemptid` for all later calls. If Moodle shows a start confirmation in
+   the browser, use the same attempt after confirming it there.
+3. For free navigation, review the questions together. For sequential or unknown
+   navigation, review each page before moving forward. A user can also explicitly
+   authorize drafting and advancing without approval on every page. The quiz
+   tools prevent opening a different page when navigation is sequential or unknown.
+4. Save using `moodle_quiz_solve(attemptid, {"1": "b"}, page=0)`. It stays
+   on that page by default. Pass `advance=true` to save and move forward. On the
+   last page this opens the summary.
+5. Show the answer sheet and get explicit approval for final submission.
+   Then call `moodle_quiz_submit(attemptid, confirm=true)` to submit the same
+   attempt from its summary.
 
 The save/submit flow is tested offline against Moodle-shaped forms with a
 mocked `processattempt.php`, and the parser is validated against a real finished

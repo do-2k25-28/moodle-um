@@ -15,8 +15,10 @@
 - `moodle_quiz_attempt` reads an in-progress page; finished attempts are parsed
   from the review page with correct-answer markers.
 - `moodle_quiz_solve` maps question-number/label answers to Moodle inputs and
-  saves the page.
-- `moodle_quiz_submit` finishes the attempt, with `confirm=true`.
+  saves in place by default. Explicit advancement can lock sequential pages.
+- `moodle_get_quiz` exposes visible navigation settings before starting.
+- `moodle_quiz_submit` finishes the same attempt from its summary with
+  `confirm=true`.
 - Tested with offline fixtures, a mocked save/submit flow, and a real review
   page.
 

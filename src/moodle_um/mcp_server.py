@@ -52,12 +52,16 @@ mcp = FastMCP(
         "activities. Use `moodle_get_page` for any page without a "
         "dedicated tool (forums, resources, etc.). ALWAYS ask the user for explicit "
         "confirmation before `moodle_submit_assignment` with confirm=true: it is "
-        "irreversible and may be graded. Use `moodle_quiz_start` and "
-        "`moodle_quiz_attempt` to read the real questions and choices, then "
-        "present them to the user and let the user decide. Use "
-        "`moodle_quiz_solve` to save proposed answers, and "
-        "`moodle_quiz_submit` only after explicit user confirmation. Never "
-        "submit a graded exam without the user's approval."
+        "irreversible and may be graded. Before taking a quiz, use "
+        "`moodle_get_quiz` to check navigation and explain that starting can use "
+        "an attempt and start the timer. If the user requires free navigation, "
+        "pass require_free_navigation=true to `moodle_quiz_start`. For sequential "
+        "or unknown navigation, work on the current page and save its answers "
+        "before advancing with `moodle_quiz_solve` (advance=true). "
+        "Use the same attempt ID throughout. Show the proposed answers for review "
+        "unless the user explicitly authorized drafting and advancing without "
+        "page-by-page approval. Show the answer sheet and get explicit user "
+        "confirmation before final submission with `moodle_quiz_submit`."
     ),
     host=MCP_HOST,
     port=MCP_PORT,
@@ -250,7 +254,9 @@ async def moodle_list_quizzes(courseid: int) -> dict:
 
 
 @mcp.tool()
-async def moodle_quiz_start(cmid: int) -> dict:
+async def moodle_quiz_start(
+    cmid: int, require_free_navigation: bool = False
+) -> dict:
     """Start or resume a quiz attempt and return its questions and choices.
 
     Creates a real attempt on Moodle (it does not submit it). Starting a quiz
@@ -262,42 +268,53 @@ async def moodle_quiz_start(cmid: int) -> dict:
 
     Args:
         cmid: course-module id of the quiz.
+        require_free_navigation: Start only if the quiz view confirms free navigation.
+            A sequential or unknown result leaves the attempt untouched.
     """
-    return await _with_client(lambda c: quiz.start_quiz(c, cmid))
+    return await _with_client(
+        lambda c: quiz.start_quiz(c, cmid, require_free_navigation=require_free_navigation)
+    )
 
 
 @mcp.tool()
-async def moodle_quiz_attempt(attemptid: int, page: int = 0) -> dict:
+async def moodle_quiz_attempt(attemptid: int, page: int | None = None) -> dict:
     """Read one page of an in-progress quiz attempt.
 
-    Returns the same question/choice structure as moodle_quiz_start, without
-    creating or submitting anything.
+    Returns the same question/choice structure as moodle_quiz_start. When
+    navigation is sequential or unknown, only the current page can be opened.
+    Use moodle_quiz_solve with advance=true to move forward after saving.
 
     Args:
         attemptid: attempt id from moodle_quiz_start or the attempt URL.
-        page: zero-based page number (default 0).
+        page: zero-based page number. Omit to open the current page.
     """
     return await _with_client(lambda c: quiz.get_attempt(c, attemptid, page))
 
 
 @mcp.tool()
 async def moodle_quiz_solve(
-    attemptid: int, answers: dict[str, Any], page: int | None = None
+    attemptid: int,
+    answers: dict[str, Any],
+    page: int | None = None,
+    advance: bool = False,
 ) -> dict:
     """Save answers for one quiz page, using question numbers or choice labels.
 
     `answers` maps a question number (for example `"1"`) to a choice label/value
     (`"b"`, `"4"`, `"True"`) or a list for multiple-response questions, and/or
-    a raw Moodle input name to its value. It saves the page; it does not submit
-    the attempt. Show the questions and proposed answers to the user first.
+    a raw Moodle input name to its value. The default saves in place.
+    Review the current page before advancing unless the user already authorized
+    drafting and advancing without page-by-page approval.
 
     Args:
         attemptid: quiz attempt id.
         answers: question-number/label map, or raw input-name map.
-        page: optional zero-based page number.
+        page: zero-based page number returned when reading the questions.
+        advance: Move to the next page after saving, or to the summary on the
+            last page. This can lock the current page in a sequential quiz.
     """
     return await _with_client(
-        lambda c: quiz.solve_attempt(c, attemptid, answers, page)
+        lambda c: quiz.solve_attempt(c, attemptid, answers, page, advance=advance)
     )
 
 
@@ -312,7 +329,7 @@ async def moodle_quiz_submit(
 
     Args:
         attemptid: quiz attempt id.
-        page: optional zero-based page number.
+        page: accepted for compatibility. Submission uses the attempt summary.
         confirm: must be true.
     """
     if not confirm:
@@ -320,12 +337,15 @@ async def moodle_quiz_submit(
             "ok": False,
             "error": "confirm=false: ask the user for explicit confirmation first.",
         }
-    return await _with_client(lambda c: quiz.submit_attempt(c, attemptid, page))
+    return await _with_client(lambda c: quiz.submit_attempt(c, attemptid))
 
 
 @mcp.tool()
 async def moodle_get_quiz(cmid: int) -> dict:
-    """Get a quiz's settings, attempts and available actions.
+    """Inspect settings and attempts without starting a quiz.
+
+    Navigation is free, sequential, or unknown if Moodle does not expose it
+    before the attempt.
 
     Args:
         cmid: course-module id (the `id=` value in /mod/quiz/view.php?id=...).

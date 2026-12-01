@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from .client import MoodleClient, MoodleError
 from .parsers import clean_text, html_to_text, soup_of, soup_text
+from .quiz import quiz_view_navigation
 
 
 # --------------------------------------------------------------------------
@@ -539,6 +540,7 @@ async def get_quiz(client: MoodleClient, cmid: int) -> dict:
         "attempts": attempts,
         "start_url": start_url,
         "can_start": bool(start_url),
+        "navigation": quiz_view_navigation(soup),
         "text": html_to_text(html, final)[:5000],
     }
 

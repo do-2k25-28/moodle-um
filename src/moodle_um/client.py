@@ -210,11 +210,14 @@ class MoodleClient:
             await self.bootstrap()
 
     # ----------------------------------------------------------------- HTTP
-    async def _get_text(self, path_or_url: str, **kwargs) -> tuple[str, str]:
+    async def _get_response(self, path_or_url: str) -> httpx.Response:
         url = self.url(path_or_url)
         if not self._allowed(url):
             raise MoodleError(f"Refusing to request non-university URL: {url}")
-        response = await self.http.get(url, **kwargs)
+        return await self.http.get(url)
+
+    async def _get_text(self, path_or_url: str) -> tuple[str, str]:
+        response = await self._get_response(path_or_url)
         return response.text, str(response.url)
 
     async def fetch(self, path_or_url: str) -> httpx.Response:
@@ -231,18 +234,23 @@ class MoodleClient:
         return response
 
     async def get_text(self, path_or_url: str) -> tuple[str, str]:
+        response = await self.get_text_response(path_or_url)
+        return response.text, str(response.url)
+
+    async def get_text_response(self, path_or_url: str) -> httpx.Response:
+        """Read a Moodle page with session renewal and redirect history."""
         await self.ensure()
-        html, final_url = await self._get_text(path_or_url)
-        if self._is_login_redirect(final_url, html):
+        response = await self._get_response(path_or_url)
+        if self._is_login_redirect(str(response.url), response.text):
             if await auth.silent_refresh(home=self.home):
                 await self._reload_session()
                 await self.bootstrap()
-                html, final_url = await self._get_text(path_or_url)
-            if self._is_login_redirect(final_url, html):
+                response = await self._get_response(path_or_url)
+            if self._is_login_redirect(str(response.url), response.text):
                 raise auth.AuthError(
                     "Moodle redirected to the login page. Run `moodle-um login`."
                 )
-        return html, final_url
+        return response
 
     @staticmethod
     def _is_login_redirect(final_url: str, html: str) -> bool:
@@ -288,19 +296,28 @@ class MoodleClient:
         data: dict[str, Any],
         files: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
+        response = await self.post_form_response(path_or_url, data, files)
+        return response.text, str(response.url)
+
+    async def post_form_response(
+        self,
+        path_or_url: str,
+        data: dict[str, Any],
+        files: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        """Post a form and retain the HTTP redirect history."""
         await self.ensure()
         url = self.url(path_or_url)
         if not self._allowed(url):
             raise MoodleError(f"Refusing to post to non-university URL: {url}")
         payload = dict(data)
         payload.setdefault("sesskey", self.sesskey)
-        response = await self.http.post(
+        return await self.http.post(
             url,
             data=payload,
             files=files,
             headers={"Referer": self.url("/my/")},
         )
-        return response.text, str(response.url)
 
     # -------------------------------------------------------------- downloads
     async def download(
