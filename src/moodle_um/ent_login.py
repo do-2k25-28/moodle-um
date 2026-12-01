@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import secrets
 import shutil
+import time
 from dataclasses import dataclass, field
+from html import escape as html_escape
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -132,6 +135,38 @@ def _slots() -> asyncio.Semaphore:
     return _browser_slots
 
 
+def sanitize_capture(html: str) -> str:
+    """Strip everything a person typed (and one-time tokens) from a page."""
+    soup = BeautifulSoup(html or "", "lxml")
+    for el in soup.find_all("input"):
+        if el.has_attr("value"):
+            el["value"] = ""
+    for el in soup.find_all("textarea"):
+        el.string = ""
+    return str(soup)
+
+
+def _capture(url: str, title: str, html: str, state: str) -> None:
+    """MOODLE_UM_LOGIN_CAPTURE=1: save each login page (values blanked) so
+    the CAS / esup-otp selectors can be fitted to the real pages."""
+    if os.environ.get("MOODLE_UM_LOGIN_CAPTURE") != "1":
+        return
+    from . import config
+
+    out = config.APP_DIR / "login-captures"
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        out.chmod(0o700)
+    except OSError:
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = out / f"{stamp}-{secrets.token_hex(3)}-{state}.html"
+    header = f"<!-- url: {html_escape(url)} | title: {html_escape(title)} | state: {state} -->\n"
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(header + sanitize_capture(html))
+
+
 async def acquire_slot() -> None:
     try:
         await asyncio.wait_for(_slots().acquire(), timeout=SLOT_WAIT)
@@ -183,13 +218,17 @@ class LoginAttempt:
         except Exception:
             content = ""
         info = classify(page.url, content, uid)
+        title = ""
+        try:
+            title = await page.title()
+        except Exception:
+            pass
         if info.state == "unknown":
-            title = ""
-            try:
-                title = await page.title()
-            except Exception:
-                pass
             logger.warning("unrecognised ENT page url=%s title=%r", page.url, title)
+        try:
+            _capture(page.url, title, content, info.state)
+        except Exception:
+            logger.exception("saving login capture failed")
         return info
 
     async def start(self, username: str, password: str) -> PageInfo:
