@@ -59,6 +59,39 @@ def user_home(token_hash: str) -> Home:
     return Home(users_dir() / token_hash)
 
 
+def moodle_user_home(moodle_user_id: int) -> Home:
+    """Per-person home in OAuth mode, keyed by the stable Moodle user id."""
+    return Home(users_dir() / f"m{int(moodle_user_id)}")
+
+
+def allowlist_file() -> Path:
+    return APP_DIR / "allowed_users.txt"
+
+
+def load_allowlist() -> set[str]:
+    """ENT usernames allowed to sign in. Missing/empty file = nobody."""
+    path = allowlist_file()
+    if not path.exists():
+        return set()
+    names = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        name = line.split("#", 1)[0].strip().lower()
+        if name:
+            names.add(name)
+    return names
+
+
+def save_allowlist(names: set[str]) -> None:
+    path = allowlist_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(f"{n}\n" for n in sorted({n.strip().lower() for n in names if n.strip()}))
+    path.write_text(body, encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
 # Backwards-compatible default paths.
 PROFILE_DIR = DEFAULT_HOME.browser_profile
 STATE_FILE = DEFAULT_HOME.state_file
