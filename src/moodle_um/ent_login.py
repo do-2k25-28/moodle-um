@@ -7,11 +7,29 @@ adjusted against real captures without touching the logic.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
+import secrets
+import shutil
 from dataclasses import dataclass, field
 from typing import Literal
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
+
+from .config import (
+    USER_AGENT,
+    Home,
+    ensure_app_dir,
+    get_site_url,
+    load_config,
+    moodle_user_home,
+    save_config,
+    users_dir,
+)
+
+logger = logging.getLogger("moodle_um.ent_login")
 
 LoginState = Literal[
     "password",
@@ -92,3 +110,170 @@ def classify(url: str, html: str, moodle_user_id: int) -> PageInfo:
     if PUSH_TEXT.search(body):
         return PageInfo("mfa_push")
     return PageInfo("unknown")
+
+
+# --------------------------------------------------------------------------
+# Headless browser driver
+# --------------------------------------------------------------------------
+
+MAX_BROWSERS = 3
+_browser_slots: asyncio.Semaphore | None = None
+
+
+def _slots() -> asyncio.Semaphore:
+    global _browser_slots
+    if _browser_slots is None:
+        _browser_slots = asyncio.Semaphore(MAX_BROWSERS)
+    return _browser_slots
+
+
+class LoginAttempt:
+    """One person's in-progress ENT sign-in in a private headless browser."""
+
+    def __init__(self) -> None:
+        self.tmp = Home(users_dir() / f".login-{secrets.token_hex(8)}")
+        self._pw = None
+        self._context = None
+        self._page = None
+        self._slot_held = False
+
+    async def _settle(self) -> None:
+        try:
+            await self._page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+
+    async def _info(self) -> PageInfo:
+        page = self._page
+        uid = 0
+        site_host = urlparse(get_site_url()).hostname or ""
+        if (urlparse(page.url).hostname or "") == site_host:
+            from .auth import _user_id
+
+            uid = await _user_id(page)
+        try:
+            content = await page.content()
+        except Exception:
+            content = ""
+        info = classify(page.url, content, uid)
+        if info.state == "unknown":
+            title = ""
+            try:
+                title = await page.title()
+            except Exception:
+                pass
+            logger.warning("unrecognised ENT page url=%s title=%r", page.url, title)
+        return info
+
+    async def start(self, username: str, password: str) -> PageInfo:
+        from playwright.async_api import async_playwright
+
+        from .auth import _launch_kwargs
+
+        await _slots().acquire()
+        self._slot_held = True
+        ensure_app_dir(self.tmp)
+        self._pw = await async_playwright().start()
+        self._context = await self._pw.chromium.launch_persistent_context(
+            **_launch_kwargs(True, self.tmp)
+        )
+        self._page = (
+            self._context.pages[0] if self._context.pages else await self._context.new_page()
+        )
+        await self._page.goto(
+            f"{get_site_url()}/login/index.php?authCAS=CAS",
+            wait_until="domcontentloaded",
+            timeout=45000,
+        )
+        info = await self._info()
+        if info.state != "password":
+            return info
+        await self._page.fill(SELECTORS["username"], username)
+        await self._page.fill(SELECTORS["password"], password)
+        remember = self._page.locator(SELECTORS["remember"])
+        try:
+            if await remember.count() and not await remember.first.is_checked():
+                await remember.first.check()
+        except Exception:
+            pass
+        await self._page.locator(SELECTORS["submit"]).first.click()
+        await self._settle()
+        return await self._info()
+
+    async def choose(self, method_id: str) -> PageInfo:
+        await self._page.locator(f'[data-method="{method_id}"]').first.click()
+        await self._settle()
+        return await self._info()
+
+    async def submit_code(self, code: str) -> PageInfo:
+        await self._page.fill(SELECTORS["code_input"], code)
+        button = self._page.locator(SELECTORS["code_submit"])
+        if await button.count():
+            await button.first.click()
+        else:
+            await self._page.keyboard.press("Enter")
+        await self._settle()
+        return await self._info()
+
+    async def poll(self) -> PageInfo:
+        await self._settle()
+        return await self._info()
+
+    async def finish(self) -> tuple[int, str]:
+        """Persist the signed-in session under the person's Moodle id."""
+        from .auth import _user_id, save_storage_state
+
+        page = self._page
+        user_id = await _user_id(page)
+        name = ""
+        for selector, attr in (("span.userinitials", "title"), (".logininfo a", None)):
+            try:
+                loc = page.locator(selector).first
+                name = (await loc.get_attribute(attr) if attr else await loc.inner_text()) or ""
+                name = name.strip()
+            except Exception:
+                name = ""
+            if name:
+                break
+        try:
+            ua = await page.evaluate("() => navigator.userAgent")
+        except Exception:
+            ua = USER_AGENT
+        state = await self._context.storage_state()
+        await self.close(keep_files=True)
+
+        final = moodle_user_home(user_id)
+        if final.path.exists():
+            shutil.rmtree(final.path, ignore_errors=True)
+        final.path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(self.tmp.path), str(final.path))
+        save_storage_state(state, final)
+        cfg = load_config(final)
+        cfg.update(
+            {
+                "site_url": get_site_url(final),
+                "user_id": user_id,
+                "user_name": name,
+                "user_agent": ua,
+            }
+        )
+        save_config(cfg, final)
+        return user_id, name
+
+    async def close(self, keep_files: bool = False) -> None:
+        try:
+            if self._context is not None:
+                await self._context.close()
+        except Exception:
+            pass
+        try:
+            if self._pw is not None:
+                await self._pw.stop()
+        except Exception:
+            pass
+        self._context = self._pw = self._page = None
+        if self._slot_held:
+            self._slot_held = False
+            _slots().release()
+        if not keep_files:
+            shutil.rmtree(self.tmp.path, ignore_errors=True)
