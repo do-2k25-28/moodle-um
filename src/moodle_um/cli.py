@@ -456,7 +456,7 @@ def download(
 def keepalive(
     once: bool = typer.Option(False, "--once", help="Ping once and exit"),
     all_users: bool = typer.Option(
-        False, "--all", help="Ping every uploaded multi-user session"
+        False, "--all", help="Also ping every signed-in user's session"
     ),
     interval: int = typer.Option(
         600, "--interval", "-i", help="Seconds between pings in loop mode"
@@ -472,6 +472,65 @@ def keepalive(
         asyncio.run(run_forever(interval, all_users=all_users))
     except KeyboardInterrupt:
         raise typer.Exit(130)
+
+
+users_app = typer.Typer(help="Manage who may sign in to the multi-user server.")
+app.add_typer(users_app, name="users")
+
+
+@users_app.command("add")
+def users_add(ent_username: str) -> None:
+    """Allow an ENT username to sign in from Claude."""
+    from .config import load_allowlist, save_allowlist
+
+    names = load_allowlist()
+    names.add(ent_username.strip().lower())
+    save_allowlist(names)
+    typer.echo(f"Allowed: {ent_username.strip().lower()}")
+
+
+@users_app.command("remove")
+def users_remove(ent_username: str) -> None:
+    """Disallow a user, revoke their tokens and delete their saved session."""
+    import shutil
+
+    from .config import load_allowlist, moodle_user_home, save_allowlist
+    from .oauth_store import get_store
+
+    name = ent_username.strip().lower()
+    save_allowlist(load_allowlist() - {name})
+    store = get_store()
+    user = store.user_by_ent(name)
+    if user is not None:
+        revoked = store.revoke_user(user["user_id"])
+        shutil.rmtree(moodle_user_home(user["user_id"]).path, ignore_errors=True)
+        store.delete_user(user["user_id"])
+        typer.echo(f"Removed {name}: {revoked} token(s) revoked, session deleted.")
+    else:
+        typer.echo(f"Removed {name} from the allowlist (never signed in).")
+
+
+@users_app.command("list")
+def users_list() -> None:
+    """Show allowed and signed-in users."""
+    from .config import load_allowlist, moodle_user_home
+    from .oauth_store import get_store
+
+    allowed = load_allowlist()
+    users = {u["ent_username"]: u for u in get_store().list_users()}
+    rows = []
+    for name in sorted(allowed | set(users)):
+        u = users.get(name)
+        rows.append(
+            {
+                "ent_username": name,
+                "display_name": u["display_name"] if u else None,
+                "allowed": name in allowed,
+                "needs_login": u["needs_login"] if u else None,
+                "session": bool(u) and moodle_user_home(u["user_id"]).state_file.exists(),
+            }
+        )
+    _print_json(rows)
 
 
 @app.command("mcp")

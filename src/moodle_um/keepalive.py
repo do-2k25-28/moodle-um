@@ -13,7 +13,7 @@ import logging
 from datetime import datetime
 
 from .client import connect
-from .config import APP_DIR, DEFAULT_HOME, Home, ensure_app_dir, user_home
+from .config import APP_DIR, DEFAULT_HOME, Home, ensure_app_dir
 
 logger = logging.getLogger("moodle_um.keepalive")
 
@@ -52,23 +52,52 @@ async def ping_once(home: Home | None = None) -> dict:
         raise
 
 
+def _oauth_user_id(home: Home) -> int | None:
+    name = home.path.name
+    if home.path.parent.name == "users" and name.startswith("m") and name[1:].isdigit():
+        return int(name[1:])
+    return None
+
+
 def session_homes() -> list[Home]:
-    """Default local session plus every uploaded multi-user session."""
+    """Default local session plus every signed-in OAuth user's session.
+
+    Legacy token-hash directories are ignored, as are users whose session is
+    known to be dead (they must reconnect from Claude).
+    """
+    from .oauth_store import get_store
+
     homes = [DEFAULT_HOME] if DEFAULT_HOME.state_file.exists() else []
     base = APP_DIR / "users"
     if base.exists():
+        store = get_store()
         for child in sorted(base.iterdir()):
-            home = user_home(child.name)
-            if home.state_file.exists():
-                homes.append(home)
+            home = Home(child)
+            user_id = _oauth_user_id(home)
+            if user_id is None or not home.state_file.exists():
+                continue
+            user = store.get_user(user_id)
+            if user is not None and user["needs_login"]:
+                continue
+            homes.append(home)
     return homes
 
 
 async def ping_all() -> list[dict]:
+    from .auth import AuthError
+    from .oauth_store import get_store
+
     results = []
     for home in session_homes():
         try:
             results.append(await ping_once(home))
+        except AuthError:
+            user_id = _oauth_user_id(home)
+            if user_id is not None:
+                store = get_store()
+                store.set_needs_login(user_id, True)
+                store.revoke_user(user_id)
+            results.append({"ok": False, "home": str(home.path)})
         except Exception:
             results.append({"ok": False, "home": str(home.path)})
     return results
