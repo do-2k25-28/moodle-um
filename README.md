@@ -3,7 +3,7 @@
 [![CI](https://github.com/do-2k25-28/moodle-um/actions/workflows/ci.yml/badge.svg)](https://github.com/do-2k25-28/moodle-um/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![MCP](https://img.shields.io/badge/MCP-stdio-6f42c1.svg)](https://modelcontextprotocol.io/)
+[![MCP](https://img.shields.io/badge/MCP-stdio%20%7C%20HTTP%20%2B%20OAuth-6f42c1.svg)](https://modelcontextprotocol.io/)
 
 A CLI and **MCP server** for the University of Montpellier Moodle
 (<https://moodle.umontpellier.fr>). It signs in through the real **ENT/CAS**
@@ -170,73 +170,75 @@ run it through `uv`:
 }
 ```
 
-### Claude.ai / cloud clients (multi-user HTTP)
+### Claude.ai (web, desktop, mobile) — multi-user server
 
-claude.ai connectors need a **public HTTPS MCP URL**; they cannot spawn a local
-stdio process. The server can host **one Moodle session per person**, with a
-personal bearer token per user.
+One server can be shared by several people. Each person signs in with their
+own ENT account and only ever sees their own Moodle.
 
-Run it in Streamable HTTP mode:
+#### For users: connect in three steps
+
+1. In Claude, open **Settings → Connectors → Add custom connector**.
+2. Enter the URL your server owner gave you, for example
+   `https://<machine>.<tailnet>.ts.net/mcp`, and leave the advanced settings
+   empty.
+3. Click **Connect**. A sign-in page opens: enter your ENT username and
+   password, then confirm with your usual second factor (phone notification
+   or code). You're sent back to Claude, connected.
+
+That's it. Claude renews its access by itself, and the server keeps your
+Moodle session alive. If the university ends your session (for example after
+a long break or a password change), Claude asks you to **Connect** again.
+
+- Your ENT password goes to the university's login page through the server's
+  headless browser and is **never stored or logged**.
+- Security keys / passkeys can't be used through the server; pick another
+  method (phone notification or code) on the second step.
+
+#### For the server owner
 
 ```bash
-# 32-byte onboarding secret; do not commit or share it
-SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
-export MOODLE_UM_MULTIUSER=1
-export MOODLE_UM_MCP_PATH="/$SECRET/mcp"
-export MOODLE_UM_PUBLIC_URL="https://<machine>.<tailnet>.ts.net/$SECRET"
-uv run moodle-um mcp --http --host 127.0.0.1 --port 8765 --path "$MOODLE_UM_MCP_PATH"
-```
+# 1. Allow people (ENT usernames). Nobody can sign in until listed.
+uv run moodle-um users add alice
+uv run moodle-um users list
+uv run moodle-um users remove alice   # also revokes access and deletes the session
 
-With Tailscale:
+# 2. Run the server
+export MOODLE_UM_OAUTH=1
+export MOODLE_UM_PUBLIC_URL="https://<machine>.<tailnet>.ts.net"
+uv run moodle-um mcp --http --host 127.0.0.1 --port 8765 --path /mcp
 
-```bash
+# 3. Publish it (claude.ai connects from Anthropic's cloud, so a
+#    tailnet-only/VPN address is not enough)
 tailscale funnel --bg 8765
 ```
 
-If Funnel is configured on a non-default HTTPS port (for example `:8443`),
-include that port in the connector URL and in `MOODLE_UM_PUBLIC_URL`.
+If Funnel uses a non-default HTTPS port (for example `:8443`), include it in
+`MOODLE_UM_PUBLIC_URL` and in the URL you give users.
 
-Each user:
+The systemd user unit [`systemd/moodle-um-mcp-http.service`](systemd/moodle-um-mcp-http.service)
+runs this setup; put `MOODLE_UM_PUBLIC_URL=…` in `~/.config/moodle-um/mcp.env`.
+Enable the [keepalive timer](#keep-the-session-alive) too: `keepalive --all`
+pings every signed-in user and flags dead sessions so Claude prompts them to
+reconnect.
 
-1. signs in once on their own machine:
-   ```bash
-   uv run moodle-um login
-   ```
-2. opens the onboarding page and uploads
-   `~/.config/moodle-um/storage_state.json`:
-   ```text
-   https://<machine>.<tailnet>.ts.net/<secret>/connect
-   ```
-3. receives a personal token, then in Claude adds the connector with:
-   - **Authentication:** No sign-in
-   - **Request headers:** `Authorization: Bearer <token>`
-   - **MCP server URL:** `https://<machine>.<tailnet>.ts.net/<secret>/mcp`
+| Setting | Meaning |
+| --- | --- |
+| `MOODLE_UM_OAUTH=1` | Multi-user OAuth mode (sign-in page, per-user sessions) |
+| `MOODLE_UM_PUBLIC_URL` | Public HTTPS base URL (OAuth issuer) |
+| `MOODLE_UM_OAUTH_REDIRECT_HOSTS` | Allowed OAuth callback hosts, default `claude.ai,claude.com` |
+| `MOODLE_UM_LEGACY_CONNECT=1` | Old upload + static-token flow (cannot be combined with OAuth) |
 
-The server validates the uploaded session against Moodle, stores it under
-`~/.config/moodle-um/users/<hash>/` (mode `0600`), and routes every MCP request
-to the user selected by the token. Run the keepalive for everyone with:
+How it works: the server is an OAuth 2.1 authorization server (dynamic client
+registration, PKCE, rotating refresh tokens). Its sign-in page drives ENT/CAS
+in a headless Chromium on the server and keeps the resulting Moodle session
+under `~/.config/moodle-um/users/m<moodle-id>/` (mode `0700`/`0600`). Tokens
+are stored hashed in `~/.config/moodle-um/oauth.sqlite3`. Only Claude's
+callback hosts can register as clients, which stops someone else's app from
+reusing the sign-in page. In this mode, file paths passed to tools are
+confined to each user's own `files/` folder.
 
-```bash
-uv run moodle-um keepalive --all
-```
-
-A systemd user service is provided in
-[`systemd/moodle-um-mcp-http.service`](systemd/moodle-um-mcp-http.service); put
-deployment values in `~/.config/moodle-um/mcp.env`:
-
-```ini
-MOODLE_UM_MCP_PATH=/<secret>/mcp
-MOODLE_UM_PUBLIC_URL=https://<machine>.<tailnet>.ts.net/<secret>
-```
-
-**Why not Claude OAuth?** Claude's "Sign in" authenticates the connector, but
-Moodle's session cookie is scoped to `moodle.umontpellier.fr`; an OAuth login
-does not give the server that cookie. The upload/token flow is the bridge that
-actually links each user's Moodle account. No ENT password is stored.
-
-**Security:** a token is a bearer credential for one Moodle session. Use HTTPS,
-do not paste it into issues or screenshots, and rotate it by uploading a new
-session (which creates a new token) if it leaks.
+**Upgrading from 0.5 (upload + token):** existing users connect again with the
+steps above. Old `users/<hash>/` folders are ignored and can be deleted.
 
 ### Claude Desktop
 

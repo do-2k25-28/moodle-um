@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Sign in once from Claude:** `MOODLE_UM_OAUTH=1` turns the HTTP server into
+  an OAuth 2.1 authorization server. Users add the connector URL, click
+  Connect, and sign in with ENT + MFA on a server-hosted page (headless
+  Chromium drives CAS and esup-otp). No local install, no files, no tokens to
+  paste. Refresh tokens rotate; Moodle sessions are kept alive per user.
+- Allowlist of ENT usernames: `moodle-um users add|remove|list`. Removing a
+  user revokes their tokens and deletes their session.
+- Dead Moodle sessions revoke the user's tokens so Claude asks them to
+  reconnect.
+- In multi-user mode, file paths in tools are confined to the user's own
+  folder (previously any server path was accepted).
+- The upload + static-token flow is now opt-in (`MOODLE_UM_LEGACY_CONNECT=1`).
+
 ## 0.5.1 — 2026-11-10
 
 - Fix the systemd keepalive unit: `--all` must be paired with `--once` so the

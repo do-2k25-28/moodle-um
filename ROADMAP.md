@@ -42,6 +42,12 @@ See [docs/quiz-test-lab.md](docs/quiz-test-lab.md). In short:
    with explicit consent.
 4. **Never** test against a graded exam or a proctored/SEB quiz.
 
+## In progress: sign in once from Claude
+
+- OAuth connector with server-side ENT login (done in code, see CHANGELOG).
+- Capture real esup-otp pages during the first live sign-in and replace the
+  synthetic fixtures in `tests/fixtures/cas/`.
+
 ## Later
 
 - Forums: list discussions, read posts, reply (with confirmation).
