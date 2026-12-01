@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -18,6 +19,27 @@ if not MCP_PATH.startswith("/"):
     MCP_PATH = "/" + MCP_PATH
 MCP_STATELESS = os.environ.get("MOODLE_UM_MCP_STATELESS", "1") != "0"
 MCP_TRANSPORT = os.environ.get("MOODLE_UM_MCP_TRANSPORT", "stdio").lower()
+OAUTH = os.environ.get("MOODLE_UM_OAUTH") == "1"
+if OAUTH:
+    MCP_PATH = "/mcp"
+
+RECONNECT_MESSAGE = (
+    "Your Moodle session expired. Reconnect the Moodle connector in Claude "
+    "(Settings → Connectors)."
+)
+
+
+def _auth_kwargs() -> dict:
+    """OAuth settings for the multi-user HTTP server (MOODLE_UM_OAUTH=1)."""
+    if not OAUTH:
+        return {}
+    from .oauth import build_auth_settings, get_provider
+    from .remote import public_base_url
+
+    return {
+        "auth": build_auth_settings(public_base_url()),
+        "auth_server_provider": get_provider(),
+    }
 
 mcp = FastMCP(
     "moodle-um",
@@ -47,11 +69,48 @@ mcp = FastMCP(
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=False
     ),
+    **_auth_kwargs(),
 )
 
 
+def _session_dead() -> dict:
+    """OAuth mode: the person's Moodle session can't be renewed.
+
+    Revoke their tokens so Claude's next request gets 401 and asks them to
+    reconnect, and tell the model what to say.
+    """
+    from .oauth import current_user_id
+    from .oauth_store import get_store
+
+    user_id = current_user_id()
+    if user_id is not None:
+        store = get_store()
+        store.set_needs_login(user_id, True)
+        store.revoke_user(user_id)
+    return {"authenticated": False, "error": RECONNECT_MESSAGE}
+
+
+def _safe_user_path(value: str) -> Path:
+    """OAuth mode: confine a file path to the caller's own files folder."""
+    from .config import current_home
+
+    base = (current_home().path / "files").resolve()
+    raw = Path(str(value)).expanduser()
+    if raw.is_absolute():
+        raise ValueError("Path is outside your files folder.")
+    target = (base / raw).resolve()
+    if target != base and base not in target.parents:
+        raise ValueError("Path is outside your files folder.")
+    return target
+
+
 async def _with_client(fn):
-    client = await connect()
+    try:
+        client = await connect()
+    except auth.AuthError:
+        if OAUTH:
+            return _session_dead()
+        raise
     try:
         return await fn(client)
     finally:
@@ -68,6 +127,8 @@ async def moodle_status() -> dict:
     try:
         client = await connect()
     except auth.AuthError as exc:
+        if OAUTH:
+            return _session_dead()
         return {"authenticated": False, "error": str(exc)}
     try:
         return {
@@ -88,6 +149,8 @@ async def moodle_login() -> dict:
     password, MFA). It then closes automatically and the session is saved. Only
     needed once, or when the session has fully expired.
     """
+    if OAUTH:
+        return {"authenticated": False, "error": RECONNECT_MESSAGE}
     if os.environ.get("MOODLE_UM_MULTIUSER") == "1":
         base = os.environ.get("MOODLE_UM_PUBLIC_URL", "").rstrip("/")
         return {
@@ -327,7 +390,18 @@ async def moodle_browser(
         actions: optional list of actions to perform before reading the page.
         screenshot: save a PNG screenshot and return its path.
     """
-    return await browser.run_actions(url, actions or [], screenshot=screenshot)
+    actions = list(actions or [])
+    if OAUTH:
+        try:
+            actions = [
+                {**a, "value": str(_safe_user_path(a.get("value", "")))}
+                if a.get("type") == "set_file"
+                else a
+                for a in actions
+            ]
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    return await browser.run_actions(url, actions, screenshot=screenshot)
 
 
 @mcp.tool()
@@ -338,6 +412,11 @@ async def moodle_download_file(url: str, dest: str | None = None) -> dict:
         url: file URL from a course or assignment page.
         dest: optional destination path; defaults to ~/Downloads/moodle-um/.
     """
+    if OAUTH:
+        try:
+            dest = str(_safe_user_path(dest or "downloads")) + ("/" if not dest else "")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     return await _with_client(lambda c: c.download(url, dest))
 
 
@@ -388,6 +467,11 @@ async def moodle_submit_assignment(
             "ok": False,
             "error": "confirm=false: ask the user for explicit confirmation first.",
         }
+    if OAUTH and files:
+        try:
+            files = [str(_safe_user_path(f)) for f in files]
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
     return await _with_client(
         lambda c: services.submit_assignment(
             c,

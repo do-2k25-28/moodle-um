@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import secrets
 import time
+from contextvars import ContextVar
 from urllib.parse import urlparse
 
 from mcp.server.auth.provider import (
@@ -38,6 +39,13 @@ ACCESS_TTL = 3600
 REFRESH_TTL = 90 * 24 * 3600
 PENDING_TTL = 300
 DEFAULT_REDIRECT_HOSTS = ["claude.ai", "claude.com"]
+
+_current_user: ContextVar[int | None] = ContextVar("moodle_oauth_user", default=None)
+
+
+def current_user_id() -> int | None:
+    """Moodle user id of the person making the current MCP request."""
+    return _current_user.get()
 
 
 def allowed_redirect_hosts() -> list[str]:
@@ -240,3 +248,54 @@ def get_provider(login_url: str | None = None) -> MoodleOAuthProvider:
 
         _provider = MoodleOAuthProvider(get_store(), login_url or public_base_url() + "/login")
     return _provider
+
+
+class OAuthHomeMiddleware:
+    """Bind each MCP request to the caller's own Moodle session directory.
+
+    Runs outside the SDK's auth middleware, so it validates the bearer token
+    itself.  Without a valid token the request gets a home that does not
+    exist (never the server owner's default session); the SDK then answers
+    401 before any tool runs.
+    """
+
+    def __init__(self, app, provider: MoodleOAuthProvider, protected_path: str = "/mcp") -> None:
+        self.app = app
+        self.provider = provider
+        self.protected_path = protected_path
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or not scope.get("path", "").startswith(
+            self.protected_path
+        ):
+            await self.app(scope, receive, send)
+            return
+        from .config import (
+            Home,
+            moodle_user_home,
+            reset_current_home,
+            set_current_home,
+            users_dir,
+        )
+
+        token = ""
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"authorization":
+                text = value.decode("latin-1")
+                if text.lower().startswith("bearer "):
+                    token = text[7:].strip()
+        access = await self.provider.load_access_token(token) if token else None
+        if access is not None and access.subject:
+            user_id = int(access.subject)
+            home = moodle_user_home(user_id)
+        else:
+            user_id = None
+            home = Home(users_dir() / ".unauthenticated")
+        home_reset = set_current_home(home)
+        user_reset = _current_user.set(user_id)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _current_user.reset(user_reset)
+            reset_current_home(home_reset)
+

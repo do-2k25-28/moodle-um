@@ -336,6 +336,8 @@ class MoodleClient:
                 dest_path = DOWNLOADS_DIR / filename
             else:
                 dest_path = Path(dest).expanduser()
+                if str(dest).endswith("/") or dest_path.is_dir():
+                    dest_path = dest_path / filename
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             if dest_path.exists():
                 stem, suffix = dest_path.stem, dest_path.suffix

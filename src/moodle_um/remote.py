@@ -238,16 +238,43 @@ class TokenAuthMiddleware:
                 reset_current_home(reset)
 
 
-def run_http() -> None:
-    """Serve the MCP app plus the /connect onboarding page."""
+OAUTH = os.environ.get("MOODLE_UM_OAUTH") == "1"
+LEGACY_CONNECT = os.environ.get("MOODLE_UM_LEGACY_CONNECT") == "1"
+
+
+def build_http_app(attempt_factory=None):
+    """The Starlette app: MCP endpoint plus OAuth sign-in or legacy onboarding."""
     from .mcp_server import mcp
 
     app = mcp.streamable_http_app()
-    app.router.routes.append(
-        Route(CONNECT_PATH, endpoint=connect_endpoint, methods=["GET", "POST"])
-    )
+    if OAUTH:
+        if LEGACY_CONNECT:
+            raise RuntimeError(
+                "MOODLE_UM_OAUTH=1 and MOODLE_UM_LEGACY_CONNECT=1 cannot be combined."
+            )
+        from .oauth import OAuthHomeMiddleware, get_provider
+        from .oauth_store import get_store
+        from .web_login import login_routes
+
+        provider = get_provider()
+        app.router.routes.extend(
+            login_routes(provider, get_store(), attempt_factory=attempt_factory)
+        )
+        app.add_middleware(OAuthHomeMiddleware, provider=provider, protected_path="/mcp")
+        return app
+
+    if MULTIUSER or LEGACY_CONNECT:
+        app.router.routes.append(
+            Route(CONNECT_PATH, endpoint=connect_endpoint, methods=["GET", "POST"])
+        )
     if MULTIUSER:
         app.add_middleware(TokenAuthMiddleware, protected_path=MCP_PATH)
+    return app
+
+
+def run_http() -> None:
+    """Serve the MCP app over Streamable HTTP."""
+    app = build_http_app()
 
     uvicorn.run(
         app,
