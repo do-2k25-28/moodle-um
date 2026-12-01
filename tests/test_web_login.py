@@ -248,3 +248,14 @@ def test_login_cookie_flags(env):
     cookie = resp.headers["set-cookie"].lower()
     assert "mu_login=" in cookie and "httponly" in cookie and "samesite=lax" in cookie
     assert "path=/login" in cookie
+
+
+def test_passkey_only_account_gets_setup_instructions(env):
+    client, provider, _ = env
+    req = new_req(provider)
+    methods = [{"id": "key", "label": "Authenticate by security key", "kind": "webauthn"}]
+    FakeAttempt.script = [PageInfo("mfa_unsupported", methods=methods)]
+    resp = post_password(client, req)
+    assert web_login.MSG_PASSKEY_ONLY in resp.text
+    assert "app.umontpellier.fr/otpum" in resp.text
+    assert FakeAttempt.instances[0].closed

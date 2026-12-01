@@ -1,0 +1,132 @@
+<!-- url: https://cas.umontpellier.fr/cas/login-HASH?service=https%3A%2F%2Fmoodle.umontpellier.fr%2Flogin%2Findex.php%3FauthCAS%3DCAS | title: UM | Authentification Renforcée | state: mfa_code -->
+<!DOCTYPE html>
+<html lang="fr"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1, shrink-to-fit=no" name="viewport"/>
+<title>UM | Authentification Renforcée</title>
+<link href="https://otp-api.umontpellier.fr//public/login.css" rel="stylesheet" type="text/css"/>
+<link href="cas.css" rel="stylesheet" type="text/css"/>
+<link href="font-css/google-fonts.css" rel="stylesheet"/>
+<link href="font-css/google-icons.css" rel="stylesheet"/>
+</head>
+<body>
+<header id="headerEcranConnexion" role="banner">
+<img alt="Logo UM" src="https://www.umontpellier.fr/wp-content/uploads/2023/01/logo_um_2022_rouge_RVB-300x110.png.webp" style="max-width: 200px; height: auto; display: block; margin: 0 auto 1rem auto;"/>
+<div style="display: flex; align-items: center; justify-content: center; gap: 0.5rem; padding: 0 1rem;">
+<div class="titre-section">
+<h1><span class="material-symbols-outlined">shield_lock</span> Authentification renforcée</h1>
+</div>
+</div>
+</header>
+<script>
+    window.onerror = function (err, file, line) {
+        window.my_error = err + " at " + file + ":" + line;
+    }
+    </script>
+<script src="javascripts/jquery/jquery.min.js"></script>
+<main role="main">
+<div class="main method-webauthn" id="content">
+<form id="fm1" method="post">
+<input id="ticket" name="ticket" type="hidden" value=""/>
+<input name="uid_hint" type="hidden" value=""/>
+<div id="errors">
+</div>
+<div id="warnings">
+</div>
+<div class="main1">
+<div class="d-none" id="no-choices">
+            To access this service, activate <a href="https://app.umontpellier.fr/otpum/protected/verifyView" tabindex="0" target="_blank">multi-factor authentication</a>.
+        </div>
+<div class="d-none" id="choices">
+<h2>Use one of the following methods to log in</h2>
+<div class="d-none" id="activateMoreMethods">
+<p>For a faster and more secure login, enable one of the following modern authentication methods:</p>
+<ul>
+<li>Notifications via the mobile app;</li>
+<li>A webAuthn hardware authentication factor (Smartphone, Windows Hello, TouchID, etc).</li>
+</ul>
+<p>To do this, go to your <a href="https://app.umontpellier.fr/otpum/protected/verifyView" tabindex="0" target="_blank">multi-factor authentication</a> settings and enable the method you want.</p>
+</div>
+<ul id="methodChoices"><li><a class="large" tabindex="0"><span>Authenticate by security key</span><img alt="" src="https://otp-api.umontpellier.fr/public/images/liste-cle.svg"/></a></li></ul>
+</div>
+<div class="" id="code">
+<div>
+<p>
+<label for="token">
+</label></p><div id="code_label"><h2><b>WebAuthn</b><br/>Utilisez <span class="factor" title="The physical factor you named 'Appareil DEVICE'">Appareil DEVICE</span> pour vous authentifier.</h2></div>
+<input accesskey="m" autocomplete="one-time-code" class="obfuscated d-none" id="token" inputmode="numeric" maxlength="6" minlength="6" name="token" pattern="[0-9]{6}" placeholder="Enter the 6-digit code" required="" type="text" value=""/>
+<p></p>
+<p>
+<label class="d-none" for="toggle_code_visibility" id="toggle_code_visibility-LABEL">
+                Show the code
+                <input id="toggle_code_visibility" onchange="document.getElementById('token').classList.toggle('obfuscated', !this.checked)" type="checkbox"/>
+</label>
+</p>
+<ul>
+<li id="retry"><a tabindex="0">Réessayer</a></li>
+<li class="d-none" id="back_to_choices" tabindex="0"><a>Other connection method</a></li>
+</ul>
+</div>
+<img alt="" id="page_icon" src="https://otp-api.umontpellier.fr/public/images/page-cle.svg"/></div>
+</div></form>
+<details class="if-not-no-choices" id="help">
+<summary>Un problème ?</summary>
+<h4>Vous souhaitez réinitialiser vos facteurs d'authentification renforcée ?</h4>
+<style>
+        #content.method-esupnfc .if-not-method-esupnfc,
+        #content.show-choices .if-not-show-choices,
+        #content:not(.show-choices) .if-show-choices,
+        #content.no-choices .if-not-no-choices {
+            display: none;
+        }
+    </style>
+<p>
+        La réinitialisation se fait via l’application dédiée :
+        <a href="https://app.umontpellier.fr/otpum/protected/recoveryVerifyView">
+            Accéder à la gestion / réinitialisation de l’authentification renforcée
+        </a>.
+        Si vous ne pouvez pas y accéder, contactez la DSIN.
+    </p>
+</details>
+</div>
+</main>
+<script type="module">
+    import * as login_js from "https://otp-api.umontpellier.fr//public/login.js?v=1"
+
+    function start(params) {
+        document.querySelector("input[name=uid_hint]").value = params.uid
+        try { 
+            // remove ticket from url for reload/navigation
+            window.history.replaceState({}, null, location.href.replace(/[?&]ticket=.*/, '').replace(/[&?]auth_checked$/, ''))
+        } catch (e) {}
+
+        if (!login_js.getUserOtpMethods_and_displayChoices) {
+            // the login.js has no export (ie prior to migration to module). It is a fatal error:
+            alert('FATAL ERROR: you must upgrade esup-otp-api to >= v2.2.0 (or downgrade esup-otp-cas-server)')
+            return
+        }
+
+        if (params.validated_otp_too_old) {
+            const validity_duration_text = login_js.milliseconds_to_french_text(params.validated_otp_too_old.validity_seconds * 1000)
+            $("#warnings").html(`
+              Votre précédente authentification renforcée a été ignorée car l'application demande une authentification renforcée récente (de moins de ${validity_duration_text})
+            `)
+        }
+
+        params.otpManagerUrl = 'https://app.umontpellier.fr/otpum/protected/verifyView'
+        login_js.getUserOtpMethods_and_displayChoices(params);
+    }
+    window.import_ok = true
+
+    start({"apiUrl":"https://otp-api.umontpellier.fr/","uid":"e20230003827","userHash":"d8b156b644408f13e31677d6df6e4bdcb5f3fa89a846ecae4cbf2e93b53dc15e","validated_otp_too_old":false})
+</script>
+<script type="module">
+    // handle "syntax error"s because of old browsers in JS code above:
+    if (!window.import_ok) alert("Votre navigateur n'est pas compatible avec cette application. Veuillez utiliser une version plus récente. " +
+        (window.my_error ? "\n\nErreur : " + window.my_error : ""))
+</script>
+<script nomodule="">
+    // for VERY old browsers
+    alert("Votre navigateur est obsolète. Veuillez mettre à jour votre navigateur.");
+</script>
+</body></html>

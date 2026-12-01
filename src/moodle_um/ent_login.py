@@ -36,6 +36,7 @@ logger = logging.getLogger("moodle_um.ent_login")
 
 LoginState = Literal[
     "password",
+    "mfa_unsupported",
     "bad_credentials",
     "mfa_choice",
     "mfa_code",
@@ -50,7 +51,8 @@ SELECTORS: dict[str, str] = {
     "submit": "button[name=submitBtn], button[type=submit], input[type=submit]",
     "remember": "input[name=rememberMe], input#rememberMe, input[name=publicWorkstation]",
     "error": "#loginErrorsPanel, .banner-danger, .alert-danger, #msg.errors, .errors",
-    "method": "[data-method]",
+    # Real esup-otp: <ul id="methodChoices"><li><a><span>label</span></a></li></ul>
+    "method": "#methodChoices a, [data-method]",
     "code_input": (
         "input[name=token], input[autocomplete=one-time-code], input[name=otp], "
         "input[name=code]"
@@ -81,6 +83,29 @@ def _method_kind(method_id: str, label: str) -> str:
     return "code"
 
 
+def _visible(el) -> bool:
+    """Best-effort static visibility: no d-none/hidden class, hidden attr or
+    display:none on the element or any ancestor."""
+    node = el
+    while node is not None and getattr(node, "name", None) not in (None, "[document]"):
+        classes = node.get("class") or []
+        style = (node.get("style") or "").replace(" ", "").lower()
+        if (
+            "d-none" in classes
+            or "hidden" in classes
+            or node.has_attr("hidden")
+            or "display:none" in style
+            or (node.name == "input" and node.get("type") == "hidden")
+        ):
+            return False
+        node = node.parent
+    return True
+
+
+def method_id_of(data_method: str | None, label: str) -> str:
+    return data_method or " ".join(label.split())
+
+
 def classify(url: str, html: str, moodle_user_id: int) -> PageInfo:
     if moodle_user_id > 1:
         return PageInfo("logged_in")
@@ -92,7 +117,7 @@ def classify(url: str, html: str, moodle_user_id: int) -> PageInfo:
             return PageInfo("bad_credentials", message=error.get_text(" ", strip=True))
         return PageInfo("password")
 
-    if soup.select_one(SELECTORS["code_input"]):
+    if any(_visible(el) for el in soup.select(SELECTORS["code_input"])):
         return PageInfo("mfa_code")
 
     if soup.select_one(SELECTORS["push_wait"]):
@@ -100,12 +125,14 @@ def classify(url: str, html: str, moodle_user_id: int) -> PageInfo:
 
     methods = []
     for el in soup.select(SELECTORS["method"]):
-        method_id = el.get("data-method") or el.get("id") or ""
         label = el.get_text(" ", strip=True)
+        method_id = method_id_of(el.get("data-method"), label)
         if method_id:
             methods.append(
                 {"id": method_id, "label": label, "kind": _method_kind(method_id, label)}
             )
+    if methods and all(m["kind"] == "webauthn" for m in methods):
+        return PageInfo("mfa_unsupported", methods=methods)
     if methods:
         return PageInfo("mfa_choice", methods=methods)
 
@@ -269,8 +296,12 @@ class LoginAttempt:
     async def choose(self, method_id: str) -> PageInfo:
         buttons = self._page.locator(SELECTORS["method"])
         for i in range(await buttons.count()):
-            if await buttons.nth(i).get_attribute("data-method") == method_id:
-                await buttons.nth(i).click()
+            button = buttons.nth(i)
+            found = method_id_of(
+                await button.get_attribute("data-method"), await button.inner_text()
+            )
+            if found == method_id:
+                await button.click()
                 break
         await self._settle()
         return await self._info()

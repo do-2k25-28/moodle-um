@@ -52,3 +52,29 @@ def test_logged_in_wins_over_html():
 
 def test_guest_user_id_is_not_logged_in():
     assert classify(CAS, page("password.html"), 1).state == "password"
+
+
+REAL_OTP = "https://cas.umontpellier.fr/cas/login-HASH?service=x"
+
+
+def test_real_passkey_only_page_is_unsupported():
+    info = classify(REAL_OTP, page("real_otp_webauthn_default.html"), 0)
+    assert info.state == "mfa_unsupported"
+    assert [m["kind"] for m in info.methods] == ["webauthn"]
+
+
+def test_hidden_code_input_is_not_a_code_page():
+    html = (
+        '<ul id="methodChoices"><li><a><span>Authenticate by security key</span></a></li>'
+        '<li><a><span>Push notification on the Esup Auth app</span></a></li></ul>'
+        '<div class="d-none"><input name="token" autocomplete="one-time-code"></div>'
+    )
+    info = classify(REAL_OTP, html, 0)
+    assert info.state == "mfa_choice"
+    assert [m["kind"] for m in info.methods] == ["webauthn", "push"]
+    assert info.methods[1]["id"] == "Push notification on the Esup Auth app"
+
+
+def test_visible_code_input_still_code_page():
+    html = '<ul id="methodChoices"></ul><input name="token" autocomplete="one-time-code">'
+    assert classify(REAL_OTP, html, 0).state == "mfa_code"

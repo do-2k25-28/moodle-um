@@ -43,6 +43,14 @@ MSG_EXPIRED = (
 MSG_UNKNOWN = "Something unexpected happened on the ENT page. Try again in a minute."
 MSG_PUSH = "Approve the sign-in on your phone. This page continues by itself."
 MSG_RATE = "Too many attempts. Wait a few minutes and try again."
+OTP_MANAGER_URL = "https://app.umontpellier.fr/otpum/protected/verifyView"
+MSG_PASSKEY_ONLY = (
+    "Your ENT account only has a passkey / security key for the second step, "
+    "and passkeys only work in your own browser, not through this server. "
+    "Enable mobile app notifications (Esup Auth) or an authenticator-app code "
+    "in your university MFA settings, then click Connect in Claude again. "
+    "Your passkey keeps working everywhere else."
+)
 MSG_BUSY = "The server is busy with other sign-ins. Wait a few seconds and try again."
 SWEEP_INTERVAL = 30.0
 
@@ -278,6 +286,14 @@ def login_routes(
             return _password_form(
                 entry.req_id, provider.pending_client_name(entry.req_id), MSG_BAD_PASSWORD
             )
+        if info.state == "mfa_unsupported":
+            await _drop(sid)
+            body = (
+                f"<h1>One more setup step</h1><p>{_text(MSG_PASSKEY_ONLY)}</p>"
+                f'<p><a href="{_esc(OTP_MANAGER_URL)}" target="_blank" rel="noopener">'
+                "Open the university MFA settings</a></p>"
+            )
+            return _page("Set up a second method", body)
         if info.state == "mfa_choice":
             return _choice_page(info)
         if info.state == "mfa_code":
