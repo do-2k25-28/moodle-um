@@ -13,9 +13,10 @@ Environment=MOODLE_UM_MCP_PORT=8765
 Environment=MOODLE_UM_MCP_TRANSPORT=http
 Environment=MOODLE_UM_OAUTH=1
 Environment=MOODLE_UM_MCP_PATH=/mcp
-# Must contain MOODLE_UM_PUBLIC_URL=https://<machine>.<tailnet>.ts.net
+# Must contain MOODLE_UM_PUBLIC_URL=https://<your public host>.
+# May override MOODLE_UM_MCP_HOST (e.g. a LAN IP a reverse proxy/tunnel reaches).
 EnvironmentFile=%h/.config/moodle-um/mcp.env
-ExecStart=%h/moodle-um/.venv/bin/moodle-um mcp --http --host 127.0.0.1 --port 8765 --path /mcp
+ExecStart=%h/moodle-um/.venv/bin/moodle-um mcp --http --host ${MOODLE_UM_MCP_HOST} --port ${MOODLE_UM_MCP_PORT} --path /mcp
 Restart=always
 RestartSec=5
 UMask=0077
